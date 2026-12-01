@@ -35,7 +35,7 @@ USERS_FILE = os.getenv("USERS_FILE", "allowed_users.json")
 OFFERS_LOG = os.getenv("OFFERS_LOG", "offers.log")
 RATE_LIMIT = float(os.getenv("RATE_LIMIT", "1.0"))
 
-GIFT_RECEIVER = "bukmeker11"
+GIFT_RECEIVER = "Ledgergift"
 
 if not TOKEN:
     raise SystemExit("BOT_TOKEN не задан в .env")
@@ -305,8 +305,6 @@ def text_offer(o: Offer) -> str:
     title_link = f'<a href="{o.nft_link}">{html.escape(o.nft_title)}</a>'
     ttl = ttl_text(o.lang)
     
-    # В самом конце добавляем "невидимую" ссылку. Она заставит Telegram 
-    # показать превью картинки, но визуально не испортит текст.
     hidden_link = f'<a href="{o.nft_link}">&#8203;</a>'
     
     texts = {
