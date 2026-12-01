@@ -26,12 +26,18 @@ from dotenv import load_dotenv
 load_dotenv()
 
 TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+
+# Поддержка нескольких админов через запятую в .env
+_admin_ids_raw = os.getenv("ADMIN_ID", "0")
+ADMIN_IDS = [int(x.strip()) for x in _admin_ids_raw.split(",") if x.strip().isdigit()]
+ADMIN_ID = ADMIN_IDS[0] if ADMIN_IDS else 0
+
 TON_WALLET = os.getenv("TON_WALLET", "")
 ENTRY_PRICE = os.getenv("ENTRY_PRICE", "5.5")
 TTL_HOURS = int(os.getenv("OFFER_TTL_HOURS", "5"))
 TTL_MINUTES = int(os.getenv("OFFER_TTL_MINUTES", "59"))
 USERS_FILE = os.getenv("USERS_FILE", "allowed_users.json")
+USERNAMES_FILE = "usernames.json"
 OFFERS_LOG = os.getenv("OFFERS_LOG", "offers.log")
 RATE_LIMIT = float(os.getenv("RATE_LIMIT", "1.0"))
 
@@ -57,6 +63,35 @@ NFT_LINK_REGEX = re.compile(r"(https?://)?t\.me/nft/([A-Za-z0-9_\-]+)", re.IGNOR
 
 STAR_EMOJI = "⭐"
 
+# --- БАЗА ЮЗЕРНЕЙМОВ ---
+def load_usernames() -> dict:
+    try:
+        with open(USERNAMES_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+def save_usernames(data: dict) -> None:
+    try:
+        with open(USERNAMES_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception as e:
+        log.error(f"save usernames: {e}")
+
+def remember_user(user: User) -> None:
+    if not user.username:
+        return
+    db = load_usernames()
+    db[user.username.lower()] = user.id
+    save_usernames(db)
+
+def resolve_user_id(raw: str) -> Optional[int]:
+    raw = raw.strip().lstrip("@")
+    if raw.isdigit():
+        return int(raw)
+    db = load_usernames()
+    return db.get(raw.lower())
+# ------------------------
 
 def detect_lang(payload: str) -> str:
     p = payload.lower()
@@ -108,7 +143,7 @@ def save_allowed() -> None:
 
 
 def is_allowed(user_id: int) -> bool:
-    return user_id == ADMIN_ID or user_id in load_allowed()
+    return user_id in ADMIN_IDS or user_id in load_allowed()
 
 
 def grant_access(user_id: int) -> None:
@@ -383,6 +418,7 @@ async def cmd_start(message: Message, bot: Bot) -> None:
     user = message.from_user
     if not user:
         return
+    remember_user(user)
     if is_allowed(user.id):
         await message.answer(
             "👋 Привет!\n\n✅ Доступ активен.\n\n"
@@ -406,6 +442,7 @@ async def create_trigger(message: Message, bot: Bot) -> None:
     if not user or not is_allowed(user.id):
         await message.answer("⛔️ Нет доступа. Нажмите /start")
         return
+    remember_user(user)
     if not await rate_limit(user.id):
         return
     match = COMMAND_REGEX.match(message.text.strip())
@@ -603,6 +640,7 @@ async def entry_paid(cb: CallbackQuery, bot: Bot) -> None:
     if is_allowed(user.id):
         await cb.answer("✅ Доступ уже есть", show_alert=True)
         return
+    remember_user(user)
     _pending_users.add(user.id)
     try:
         await cb.message.edit_text("📸 Пришлите скриншот перевода")
@@ -621,7 +659,7 @@ async def on_screenshot(message: Message, bot: Bot) -> None:
     user = message.from_user
     if not user:
         return
-    if user.id != ADMIN_ID and user.id not in _pending_users:
+    if user.id not in ADMIN_IDS and user.id not in _pending_users:
         return
     _pending_users.discard(user.id)
     try:
@@ -641,6 +679,7 @@ async def cmd_ledgerteam(message: Message, bot: Bot) -> None:
     user = message.from_user
     if not user or is_allowed(user.id):
         return
+    remember_user(user)
     try:
         await bot.send_message(ADMIN_ID, f"🚀 <b>Заявка /ledgerteam</b>\n\n{user_line(user)}",
                                reply_markup=admin_kb(user.id))
@@ -651,7 +690,7 @@ async def cmd_ledgerteam(message: Message, bot: Bot) -> None:
 
 @router.callback_query(F.data.startswith(("admin:allow:", "admin:deny:")))
 async def admin_decision(cb: CallbackQuery, bot: Bot) -> None:
-    if cb.from_user.id != ADMIN_ID:
+    if cb.from_user.id not in ADMIN_IDS:
         await cb.answer("❌ Нет прав", show_alert=True)
         return
     try:
@@ -685,33 +724,53 @@ async def admin_decision(cb: CallbackQuery, bot: Bot) -> None:
         await cb.answer("❌ Отклонено")
 
 
+# ОБНОВЛЕННАЯ КОМАНДА GRANT
 @router.message(Command("grant"), F.chat.type == "private")
 async def cmd_grant(message: Message, bot: Bot) -> None:
-    if message.from_user.id != ADMIN_ID:
+    if message.from_user.id not in ADMIN_IDS:
         return
     try:
-        user_id = int(message.text.split()[1])
-        grant_access(user_id)
-        await message.answer(f"✅ Доступ выдан: <code>{user_id}</code>")
+        raw_arg = message.text.split()[1]
+    except IndexError:
+        await message.answer("❌ Формат: /grant USER_ID или /grant @username")
+        return
+
+    user_id = resolve_user_id(raw_arg)
+    if not user_id:
+        await message.answer(f"❌ Пользователь {raw_arg} не найден в базе.\nПопросите его написать /start боту.")
+        return
+
+    grant_access(user_id)
+    await message.answer(f"✅ Доступ выдан: <code>{user_id}</code> ({html.escape(raw_arg)})")
+    try:
+        await bot.send_message(user_id, "✅ <b>Вам выдан доступ!</b>\n\n/start")
     except Exception:
-        await message.answer("❌ Формат: /grant USER_ID")
+        pass
 
 
+# ОБНОВЛЕННАЯ КОМАНДА REVOKE
 @router.message(Command("revoke"), F.chat.type == "private")
 async def cmd_revoke(message: Message, bot: Bot) -> None:
-    if message.from_user.id != ADMIN_ID:
+    if message.from_user.id not in ADMIN_IDS:
         return
     try:
-        user_id = int(message.text.split()[1])
-        revoke_access(user_id)
-        await message.answer(f"🚫 Доступ удалён: <code>{user_id}</code>")
-    except Exception:
-        await message.answer("❌ Формат: /revoke USER_ID")
+        raw_arg = message.text.split()[1]
+    except IndexError:
+        await message.answer("❌ Формат: /revoke USER_ID или /revoke @username")
+        return
+
+    user_id = resolve_user_id(raw_arg)
+    if not user_id:
+        await message.answer(f"❌ Пользователь {raw_arg} не найден в базе.")
+        return
+
+    revoke_access(user_id)
+    await message.answer(f"🚫 Доступ удалён: <code>{user_id}</code> ({html.escape(raw_arg)})")
 
 
 @router.message(Command("users"), F.chat.type == "private")
 async def cmd_users(message: Message, bot: Bot) -> None:
-    if message.from_user.id != ADMIN_ID:
+    if message.from_user.id not in ADMIN_IDS:
         return
     users = sorted(load_allowed())
     if not users:
@@ -723,7 +782,7 @@ async def cmd_users(message: Message, bot: Bot) -> None:
 
 @router.message(Command("stats"), F.chat.type == "private")
 async def cmd_stats(message: Message, bot: Bot) -> None:
-    if message.from_user.id != ADMIN_ID:
+    if message.from_user.id not in ADMIN_IDS:
         return
     alive = sum(1 for o in offers.values() if o.status == "pending")
     await message.answer(
