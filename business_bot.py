@@ -27,7 +27,6 @@ load_dotenv()
 
 TOKEN = os.getenv("BOT_TOKEN", "")
 
-# Главный админ (ID берется из .env)
 try:
     MAIN_ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 except ValueError:
@@ -68,14 +67,14 @@ STAR_EMOJI = "⭐"
 
 
 # --- БАЗА ДАННЫХ ---
-def _load_json(filename: str, default: dict) -> dict:
+def _load_json(filename: str, default):
     try:
         with open(filename, "r", encoding="utf-8") as f:
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return default
 
-def _save_json(filename: str, data: dict) -> None:
+def _save_json(filename: str, data) -> None:
     try:
         with open(filename, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
@@ -112,8 +111,12 @@ def load_admins() -> set[int]:
 def save_admins(admins: set[int]) -> None:
     _save_json(ADMINS_FILE, sorted(admins))
 
+def get_all_admin_ids() -> set[int]:
+    """Возвращает множество ВСЕХ админов: главный + добавленные."""
+    return {MAIN_ADMIN_ID} | load_admins()
+
 def is_admin(user_id: int) -> bool:
-    return user_id == MAIN_ADMIN_ID or user_id in load_admins()
+    return user_id in get_all_admin_ids()
 
 def is_main_admin(user_id: int) -> bool:
     return user_id == MAIN_ADMIN_ID
@@ -138,7 +141,7 @@ def save_allowed(users: set[int]) -> None:
     _save_json(USERS_FILE, sorted(users))
 
 def is_allowed(user_id: int) -> bool:
-    return user_id == MAIN_ADMIN_ID or user_id in load_admins() or user_id in load_allowed()
+    return is_admin(user_id) or user_id in load_allowed()
 
 def grant_access(user_id: int) -> None:
     users = load_allowed()
@@ -444,14 +447,13 @@ async def cmd_start(message: Message, bot: Bot) -> None:
         return
     remember_user(user)
     
-    is_admin_user = is_admin(user.id)
     if is_allowed(user.id):
         text = "👋 Привет!\n\n✅ Доступ активен.\n\n"
-        if is_admin_user:
+        if is_main_admin(user.id):
+            text += "👑 <b>Вы главный админ.</b>\n"
+            text += "Команды: <code>/addadmin</code>, <code>/removeadmin</code>, <code>/admins</code>\n\n"
+        elif is_admin(user.id):
             text += "🛠 <b>Вы админ.</b>\n\n"
-            if is_main_admin(user.id):
-                text += "👑 <b>Вы главный админ.</b>\n"
-                text += "Команды: <code>/addadmin</code>, <code>/removeadmin</code>\n\n"
         text += (
             "Создать оффер:\n"
             "<code>купить https://t.me/nft/KissedFrog-10226 250</code>\n\n"
@@ -617,10 +619,12 @@ async def confirm_sent(cb: CallbackQuery, bot: Bot) -> None:
     offer.status = "completed"
     log_offer(offer)
     await cb.answer(text_sent_alert(offer.lang), show_alert=True)
-    if MAIN_ADMIN_ID:
+    
+    # Уведомление о продаже всем админам
+    for admin_id in get_all_admin_ids():
         try:
             await bot.send_message(
-                MAIN_ADMIN_ID,
+                admin_id,
                 f"✅ <b>Продажа завершена</b>\n\nОффер: <code>{offer_id}</code>\n"
                 f"Подарок: {html.escape(offer.nft_title)}\n"
                 f"Цена: {offer.price} {offer.currency}\n"
@@ -628,6 +632,7 @@ async def confirm_sent(cb: CallbackQuery, bot: Bot) -> None:
             )
         except Exception:
             pass
+            
     offers.pop(offer_id, None)
 
 
@@ -679,11 +684,15 @@ async def entry_paid(cb: CallbackQuery, bot: Bot) -> None:
         await cb.message.edit_text("📸 Пришлите скриншот перевода")
     except Exception:
         pass
-    try:
-        await bot.send_message(MAIN_ADMIN_ID, f"🔔 <b>Заявка на вход</b>\n\n{user_line(user)}",
-                               reply_markup=admin_kb(user.id))
-    except Exception as e:
-        log.error(f"admin notify: {e}")
+        
+    # Рассылка заявки ВСЕМ админам
+    for admin_id in get_all_admin_ids():
+        try:
+            await bot.send_message(admin_id, f"🔔 <b>Заявка на вход</b>\n\n{user_line(user)}",
+                                   reply_markup=admin_kb(user.id))
+        except Exception as e:
+            log.error(f"admin notify {admin_id}: {e}")
+            
     await cb.answer("✅ Заявка отправлена")
 
 
@@ -692,19 +701,24 @@ async def on_screenshot(message: Message, bot: Bot) -> None:
     user = message.from_user
     if not user:
         return
-    if user.id != MAIN_ADMIN_ID and user.id not in _pending_users:
+    # Проверяем, что это либо админ, либо тот, кто подал заявку
+    if user.id not in get_all_admin_ids() and user.id not in _pending_users:
         return
     _pending_users.discard(user.id)
-    try:
-        await bot.copy_message(
-            chat_id=MAIN_ADMIN_ID, from_chat_id=message.chat.id,
-            message_id=message.message_id,
-            caption=f"📸 <b>Скриншот оплаты</b>\n\n{user_line(user)}",
-            reply_markup=admin_kb(user.id),
-        )
-        await message.answer("✅ Скриншот отправлен")
-    except Exception as e:
-        log.error(f"screenshot: {e}")
+    
+    # Рассылка скриншота ВСЕМ админам
+    for admin_id in get_all_admin_ids():
+        try:
+            await bot.copy_message(
+                chat_id=admin_id, from_chat_id=message.chat.id,
+                message_id=message.message_id,
+                caption=f"📸 <b>Скриншот оплаты</b>\n\n{user_line(user)}",
+                reply_markup=admin_kb(user.id),
+            )
+        except Exception as e:
+            log.error(f"screenshot to {admin_id}: {e}")
+            
+    await message.answer("✅ Скриншот отправлен")
 
 
 @router.message(Command("ledgerteam"), F.chat.type == "private")
@@ -713,12 +727,21 @@ async def cmd_ledgerteam(message: Message, bot: Bot) -> None:
     if not user or is_allowed(user.id):
         return
     remember_user(user)
-    try:
-        await bot.send_message(MAIN_ADMIN_ID, f"🚀 <b>Заявка /ledgerteam</b>\n\n{user_line(user)}",
-                               reply_markup=admin_kb(user.id))
+    
+    # Рассылка заявки ВСЕМ админам
+    sent = False
+    for admin_id in get_all_admin_ids():
+        try:
+            await bot.send_message(admin_id, f"🚀 <b>Заявка /ledgerteam</b>\n\n{user_line(user)}",
+                                   reply_markup=admin_kb(user.id))
+            sent = True
+        except Exception as e:
+            log.error(f"admin notify {admin_id}: {e}")
+            
+    if sent:
         await message.answer("✅ Заявка отправлена")
-    except Exception:
-        pass
+    else:
+        await message.answer("⚠️ Не удалось отправить заявку админам.")
 
 
 @router.callback_query(F.data.startswith(("admin:allow:", "admin:deny:")))
